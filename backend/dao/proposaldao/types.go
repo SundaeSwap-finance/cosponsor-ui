@@ -21,19 +21,22 @@ type Proposal struct {
 	UserID   string `dynamodbav:"user_id" ddb:"gsi_hash:ByUser" json:"user_id"`
 	UserName string `dynamodbav:"user_govtool_username,omitempty" json:"user_govtool_username,omitempty"`
 
-	// Lifecycle.
-	IsDraft           bool      `dynamodbav:"is_draft" json:"is_draft"`
-	IsSubmitted       bool      `dynamodbav:"prop_submitted" json:"prop_submitted"`
-	SubmissionTxHash  string    `dynamodbav:"prop_submission_tx_hash,omitempty" json:"prop_submission_tx_hash,omitempty"`
-	SubmissionDate    string    `dynamodbav:"prop_submission_date,omitempty" json:"prop_submission_date,omitempty"`
-	PropRevisionActive bool     `dynamodbav:"prop_rev_active" json:"prop_rev_active"`
-	IsLocked          *bool     `dynamodbav:"is_locked,omitempty" json:"is_locked,omitempty"`
+	// Lifecycle. Publication makes an authored draft public/sponsorable;
+	// submission is the later, funded Cardano governance action.
+	IsDraft            bool   `dynamodbav:"is_draft" json:"is_draft"`
+	PublicationTxHash  string `dynamodbav:"prop_publication_tx_hash,omitempty" json:"prop_publication_tx_hash,omitempty"`
+	PublicationSlot    uint64 `dynamodbav:"prop_publication_slot,omitempty" json:"prop_publication_slot,omitempty"`
+	IsSubmitted        bool   `dynamodbav:"prop_submitted" json:"prop_submitted"`
+	SubmissionTxHash   string `dynamodbav:"prop_submission_tx_hash,omitempty" json:"prop_submission_tx_hash,omitempty"`
+	SubmissionDate     string `dynamodbav:"prop_submission_date,omitempty" json:"prop_submission_date,omitempty"`
+	PropRevisionActive bool   `dynamodbav:"prop_rev_active" json:"prop_rev_active"`
+	IsLocked           *bool  `dynamodbav:"is_locked,omitempty" json:"is_locked,omitempty"`
 
 	// Prose.
-	Name      string `dynamodbav:"prop_name,omitempty" json:"prop_name,omitempty"`
-	Abstract  string `dynamodbav:"prop_abstract,omitempty" json:"prop_abstract,omitempty"`
+	Name       string `dynamodbav:"prop_name,omitempty" json:"prop_name,omitempty"`
+	Abstract   string `dynamodbav:"prop_abstract,omitempty" json:"prop_abstract,omitempty"`
 	Motivation string `dynamodbav:"prop_motivation,omitempty" json:"prop_motivation,omitempty"`
-	Rationale string `dynamodbav:"prop_rationale,omitempty" json:"prop_rationale,omitempty"`
+	Rationale  string `dynamodbav:"prop_rationale,omitempty" json:"prop_rationale,omitempty"`
 
 	// Action-type classification (Treasury Withdrawal / Hard Fork /
 	// Info Action / etc.). Stored as a string for forward compat;
@@ -41,9 +44,9 @@ type Proposal struct {
 	GovActionType string `dynamodbav:"gov_action_type" ddb:"gsi_hash:ByActionType" json:"gov_action_type_id"`
 
 	// Type-specific bodies. Only one is populated per proposal.
-	Withdrawals          []Withdrawal       `dynamodbav:"proposal_withdrawals,omitempty" json:"proposal_withdrawals,omitempty"`
-	HardForkContent      *HardForkContent   `dynamodbav:"proposal_hard_fork_content,omitempty" json:"proposal_hard_fork_content,omitempty"`
-	ConstitutionContent  *ConstitutionContent `dynamodbav:"proposal_constitution_content,omitempty" json:"proposal_constitution_content,omitempty"`
+	Withdrawals         []Withdrawal         `dynamodbav:"proposal_withdrawals,omitempty" json:"proposal_withdrawals,omitempty"`
+	HardForkContent     *HardForkContent     `dynamodbav:"proposal_hard_fork_content,omitempty" json:"proposal_hard_fork_content,omitempty"`
+	ConstitutionContent *ConstitutionContent `dynamodbav:"proposal_constitution_content,omitempty" json:"proposal_constitution_content,omitempty"`
 
 	// Free-form references the author wants to surface alongside
 	// the proposal.

@@ -29,9 +29,19 @@ type AnchoredDocument struct {
 	// time so the API can filter without re-decoding the body.
 	DocType string `dynamodbav:"doc_type,omitempty" ddb:"gsi_hash:ByDocType" json:"doc_type,omitempty"`
 
+	// ProposalID links a validated publication reference to the authored
+	// proposal record it made public.
+	ProposalID string `dynamodbav:"proposal_id,omitempty" json:"proposal_id,omitempty"`
+
+	// ReferenceURI and ReferenceHash preserve a label-1694 {uri, hash}
+	// publication reference as structured fields in addition to RawDocument.
+	ReferenceURI  string `dynamodbav:"reference_uri,omitempty" json:"reference_uri,omitempty"`
+	ReferenceHash string `dynamodbav:"reference_hash,omitempty" json:"reference_hash,omitempty"`
+
 	// SubjectKey is the value of body.subject.actionId (or .uri)
-	// flattened into a single string the BySubject GSI keys on.
-	// Empty for DraftProposal documents, which have no subject.
+	// flattened into a single string the BySubject GSI keys on. Validated
+	// publication references use their proposal_id so they can be retrieved
+	// through GET /proposals/{id}/onchain-docs.
 	SubjectKey string `dynamodbav:"subject_key,omitempty" ddb:"gsi_hash:BySubject" json:"subject_key,omitempty"`
 
 	// SubjectType is the @type of the subject reference
