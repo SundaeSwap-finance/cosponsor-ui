@@ -6,13 +6,20 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws/awserr"
+	"github.com/aws/aws-sdk-go/service/dynamodb"
 	"github.com/aws/aws-sdk-go/service/dynamodb/dynamodbiface"
 	"github.com/gofrs/uuid"
 	"github.com/savaki/ddb"
 )
 
-// ErrNotFound signals a missing proposal row.
-var ErrNotFound = errors.New("proposal not found")
+var (
+	// ErrNotFound signals a missing proposal row.
+	ErrNotFound = errors.New("proposal not found")
+	// ErrPublicationConflict means a proposal is missing, already submitted, or
+	// was published by a different transaction.
+	ErrPublicationConflict = errors.New("proposal cannot be published")
+)
 
 // DAO is the data-access object for authored proposals.
 type DAO struct {
@@ -74,6 +81,20 @@ func (d *DAO) Get(ctx context.Context, id string) (Proposal, error) {
 	return p, nil
 }
 
+// GetConsistent fetches a proposal using a strongly consistent read. The
+// on-chain indexer uses this immediately after a user may have created a draft.
+func (d *DAO) GetConsistent(ctx context.Context, id string) (Proposal, error) {
+	var p Proposal
+	err := d.table.Get(id).ConsistentRead(true).ScanWithContext(ctx, &p)
+	if err != nil {
+		if ddb.IsItemNotFoundError(err) {
+			return Proposal{}, ErrNotFound
+		}
+		return Proposal{}, fmt.Errorf("get proposal %s consistently: %w", id, err)
+	}
+	return p, nil
+}
+
 // Update overwrites the existing row. The caller is responsible for
 // passing a complete record (we are not doing patch semantics here).
 // UpdatedAt is restamped server-side.
@@ -86,6 +107,60 @@ func (d *DAO) Update(ctx context.Context, p *Proposal) error {
 		return fmt.Errorf("put proposal: %w", err)
 	}
 	return nil
+}
+
+// MarkPublished atomically transitions a draft to its public, sponsorable
+// state. Replaying the same transaction is safe; a different publication or a
+// final governance submission cannot overwrite the recorded chain event.
+func (d *DAO) MarkPublished(ctx context.Context, proposalID, txHash string, slot uint64) error {
+	if proposalID == "" || txHash == "" {
+		return fmt.Errorf("publish requires proposal_id and transaction hash")
+	}
+
+	err := d.table.Update(proposalID).
+		Condition("attribute_exists(#ProposalID)").
+		Condition("((#IsDraft = ? and attribute_not_exists(#PublicationTxHash)) or (#IsDraft = ? and #PublicationTxHash = ? and #PublicationSlot = ?))", true, false, txHash, slot).
+		Condition("#IsSubmitted = ?", false).
+		Set("#IsDraft = ?", false).
+		Set("#PublicationTxHash = ?", txHash).
+		Set("#PublicationSlot = ?", slot).
+		RunWithContext(ctx)
+	if isConditionalCheckFailed(err) {
+		return fmt.Errorf("%w: %s", ErrPublicationConflict, proposalID)
+	}
+	if err != nil {
+		return fmt.Errorf("publish proposal %s: %w", proposalID, err)
+	}
+	return nil
+}
+
+// RevertPublication returns a proposal to draft only when the rolled-back
+// transaction and slot are still its recorded publication. A missing or
+// superseded publication is an idempotent no-op.
+func (d *DAO) RevertPublication(ctx context.Context, proposalID, txHash string, slot uint64) error {
+	if proposalID == "" || txHash == "" {
+		return nil
+	}
+
+	err := d.table.Update(proposalID).
+		Condition("#PublicationTxHash = ?", txHash).
+		Condition("#PublicationSlot = ?", slot).
+		Set("#IsDraft = ?", true).
+		Remove("#PublicationTxHash").
+		Remove("#PublicationSlot").
+		RunWithContext(ctx)
+	if isConditionalCheckFailed(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("revert publication for proposal %s: %w", proposalID, err)
+	}
+	return nil
+}
+
+func isConditionalCheckFailed(err error) bool {
+	var awsErr awserr.Error
+	return errors.As(err, &awsErr) && awsErr.Code() == dynamodb.ErrCodeConditionalCheckFailedException
 }
 
 // Delete removes a proposal by id.

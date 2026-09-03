@@ -2,25 +2,45 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/SundaeSwap-finance/cosponsor-ui/backend/dao/onchaindao"
+	"github.com/SundaeSwap-finance/cosponsor-ui/backend/dao/proposaldao"
 	"github.com/SundaeSwap-finance/cosponsor-ui/backend/shared/cip184"
+	"github.com/SundaeSwap-finance/cosponsor-ui/backend/shared/proposalmetadata"
 	sundaecli "github.com/SundaeSwap-finance/sundae-go-utils/sundae-cli"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/gofrs/uuid"
 	"github.com/rs/zerolog"
 )
 
-// Handler is the sync-v2-consumer callback bundle for the on-chain
-// CIP-184 indexer. The indexer scans transaction metadata for label
-// 1694 — the CIP-100 anchor label CIP-184 uses — decodes the JSON,
-// classifies it by @type, and persists it to onchaindao.
+const maxMetadataTextBytes = 64
+
+type onchainStore interface {
+	Upsert(context.Context, *onchaindao.AnchoredDocument) error
+	Delete(context.Context, string) error
+}
+
+type proposalStore interface {
+	GetConsistent(context.Context, string) (proposaldao.Proposal, error)
+	MarkPublished(context.Context, string, string, uint64) error
+	RevertPublication(context.Context, string, string, uint64) error
+}
+
+// Handler is the sync-v2-consumer callback bundle for governance metadata at
+// label 1694. In addition to indexing documents, a {uri, hash} reference signed
+// by its proposal's author promotes that stored draft.
 type Handler struct {
-	logger  zerolog.Logger
-	onchain *onchaindao.DAO
+	logger    zerolog.Logger
+	onchain   onchainStore
+	proposals proposalStore
 }
 
 // rollForward is called once per transaction as the chain advances.
@@ -31,15 +51,42 @@ func (h *Handler) rollForward(ctx context.Context, tx ledger.Transaction, slot u
 	}
 	for _, doc := range docs {
 		doc.Slot = slot
+
+		proposalID, isPublication, err := h.validatePublication(ctx, tx, doc)
+		if err != nil {
+			return err
+		}
+
 		if sundaecli.CommonOpts.Dry {
 			h.logger.Info().
 				Str("tx", doc.TxHash).
 				Uint64("slot", slot).
 				Str("@type", doc.DocType).
-				Str("subject", doc.SubjectKey).
-				Msg("would index CIP-184 document")
+				Str("proposal_id", proposalID).
+				Bool("publishes_proposal", isPublication).
+				Msg("would index governance metadata")
 			continue
 		}
+
+		if isPublication {
+			if err := h.proposals.MarkPublished(ctx, proposalID, doc.TxHash, slot); err != nil {
+				if errors.Is(err, proposaldao.ErrPublicationConflict) {
+					h.logger.Warn().Err(err).
+						Str("tx", doc.TxHash).
+						Str("proposal_id", proposalID).
+						Msg("publication did not transition proposal")
+					isPublication = false
+				} else {
+					return err
+				}
+			}
+		}
+		if isPublication {
+			doc.ProposalID = proposalID
+			doc.SubjectKey = proposalID
+			doc.SubjectType = "Proposal"
+		}
+
 		if err := h.onchain.Upsert(ctx, &doc); err != nil {
 			h.logger.Error().Err(err).Str("anchor", doc.AnchorRef).Msg("failed to persist on-chain document")
 			return err
@@ -47,22 +94,32 @@ func (h *Handler) rollForward(ctx context.Context, tx ledger.Transaction, slot u
 		h.logger.Info().
 			Str("anchor", doc.AnchorRef).
 			Str("@type", doc.DocType).
-			Msg("indexed CIP-184 document")
+			Str("proposal_id", doc.ProposalID).
+			Msg("indexed governance metadata")
 	}
 	return nil
 }
 
-// rollBack is called when the upstream sync replays a fork; the
-// indexer must un-do whatever rollForward wrote for the same tx.
-func (h *Handler) rollBack(ctx context.Context, tx ledger.Transaction, _ uint64) error {
+// rollBack is called when the upstream sync replays a fork; the indexer must
+// undo both the indexed document and any publication transition caused by it.
+func (h *Handler) rollBack(ctx context.Context, tx ledger.Transaction, slot uint64) error {
 	docs := extractCIP184Documents(tx)
 	if len(docs) == 0 {
 		return nil
 	}
 	for _, doc := range docs {
+		proposalID, _ := publicationProposalID(doc.ReferenceURI)
 		if sundaecli.CommonOpts.Dry {
-			h.logger.Info().Str("anchor", doc.AnchorRef).Msg("would delete on-chain document (rollback)")
+			h.logger.Info().
+				Str("anchor", doc.AnchorRef).
+				Str("proposal_id", proposalID).
+				Msg("would roll back governance metadata")
 			continue
+		}
+		if proposalID != "" {
+			if err := h.proposals.RevertPublication(ctx, proposalID, doc.TxHash, slot); err != nil {
+				return err
+			}
 		}
 		if err := h.onchain.Delete(ctx, doc.AnchorRef); err != nil {
 			h.logger.Error().Err(err).Str("anchor", doc.AnchorRef).Msg("failed to delete on-chain document")
@@ -107,7 +164,7 @@ func extractCIP184Documents(tx ledger.Transaction) []onchaindao.AnchoredDocument
 	if docs := decodeInlineDocuments(jsonBytes, txHash); len(docs) > 0 {
 		return docs
 	}
-	if ref := decodeReference(jsonBytes, txHash); ref != nil {
+	if ref := decodeReference(raw, jsonBytes, txHash); ref != nil {
 		return []onchaindao.AnchoredDocument{*ref}
 	}
 	return nil
@@ -138,24 +195,198 @@ func decodeInlineDocuments(jsonBytes []byte, txHash string) []onchaindao.Anchore
 	return nil
 }
 
-// decodeReference handles the {uri, hash} case. Indexing the
-// reference itself is useful: it makes the anchor discoverable,
-// while a downstream fetcher can populate `raw_document` later by
-// retrieving the URI and verifying the hash.
-func decodeReference(jsonBytes []byte, txHash string) *onchaindao.AnchoredDocument {
-	var ref struct {
-		URI  string `json:"uri"`
-		Hash string `json:"hash"`
-	}
-	if err := json.Unmarshal(jsonBytes, &ref); err != nil || ref.URI == "" {
+// decodeReference handles the {uri, hash} case. Cardano text metadatum is
+// limited to 64 bytes, so canonical API URLs are represented as a list of
+// contiguous text chunks. A single text value remains valid for shorter URLs.
+func decodeReference(raw common.TransactionMetadatum, jsonBytes []byte, txHash string) *onchaindao.AnchoredDocument {
+	metadataMap, ok := raw.(common.MetaMap)
+	if !ok || len(metadataMap.Pairs) != 2 {
 		return nil
 	}
-	return &onchaindao.AnchoredDocument{
-		AnchorRef:   fmt.Sprintf("%s#%d", txHash, cip184.MetadataLabel1694),
-		TxHash:      txHash,
-		RawDocument: string(jsonBytes),
-		External:    true,
+
+	var uri, hash string
+	for _, pair := range metadataMap.Pairs {
+		key, ok := pair.Key.(common.MetaText)
+		if !ok {
+			return nil
+		}
+		switch key.Value {
+		case "uri":
+			if uri != "" {
+				return nil
+			}
+			uri, ok = decodeTextChunks(pair.Value)
+		case "hash":
+			if hash != "" {
+				return nil
+			}
+			value, isText := pair.Value.(common.MetaText)
+			ok = isText && len([]byte(value.Value)) <= maxMetadataTextBytes
+			if ok {
+				hash = value.Value
+			}
+		default:
+			return nil
+		}
+		if !ok {
+			return nil
+		}
 	}
+	if uri == "" || hash == "" {
+		return nil
+	}
+
+	return &onchaindao.AnchoredDocument{
+		AnchorRef:     fmt.Sprintf("%s#%d", txHash, cip184.MetadataLabel1694),
+		TxHash:        txHash,
+		ReferenceURI:  uri,
+		ReferenceHash: hash,
+		RawDocument:   string(jsonBytes),
+		External:      true,
+	}
+}
+
+func decodeTextChunks(value common.TransactionMetadatum) (string, bool) {
+	if text, ok := value.(common.MetaText); ok {
+		return text.Value, text.Value != "" && len([]byte(text.Value)) <= maxMetadataTextBytes
+	}
+
+	list, ok := value.(common.MetaList)
+	if !ok || len(list.Items) < 2 {
+		return "", false
+	}
+	var joined strings.Builder
+	for i, item := range list.Items {
+		text, ok := item.(common.MetaText)
+		if !ok {
+			return "", false
+		}
+		chunkLength := len([]byte(text.Value))
+		if chunkLength == 0 || chunkLength > maxMetadataTextBytes {
+			return "", false
+		}
+		if i < len(list.Items)-1 && chunkLength != maxMetadataTextBytes {
+			return "", false
+		}
+		joined.WriteString(text.Value)
+	}
+	return joined.String(), true
+}
+
+// validatePublication determines whether an external governance-metadata
+// reference is an authorized publication of an existing proposal draft. Data
+// that does not satisfy the publication contract is still indexed normally.
+func (h *Handler) validatePublication(
+	ctx context.Context,
+	tx ledger.Transaction,
+	doc onchaindao.AnchoredDocument,
+) (string, bool, error) {
+	if h.proposals == nil || doc.ReferenceURI == "" || doc.ReferenceHash == "" {
+		return "", false, nil
+	}
+
+	proposalID, ok := publicationProposalID(doc.ReferenceURI)
+	if !ok {
+		return "", false, nil
+	}
+
+	proposal, err := h.proposals.GetConsistent(ctx, proposalID)
+	if errors.Is(err, proposaldao.ErrNotFound) {
+		h.logger.Warn().
+			Str("tx", doc.TxHash).
+			Str("proposal_id", proposalID).
+			Msg("publication references an unknown proposal")
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("load proposal %s for publication: %w", proposalID, err)
+	}
+
+	_, expectedHash, err := proposalmetadata.Render(proposalmetadata.Content{
+		Title:      proposal.Name,
+		Abstract:   proposal.Abstract,
+		Motivation: proposal.Motivation,
+		Rationale:  proposal.Rationale,
+	})
+	if err != nil {
+		return "", false, err
+	}
+	publishedHash, ok := normalizeMetadataHash(doc.ReferenceHash)
+	if !ok || publishedHash != expectedHash {
+		h.logger.Warn().
+			Str("tx", doc.TxHash).
+			Str("proposal_id", proposalID).
+			Msg("publication metadata hash does not match the current draft")
+		return "", false, nil
+	}
+
+	if err := verifyAuthorSignature(tx, proposal.UserID); err != nil {
+		h.logger.Warn().Err(err).
+			Str("tx", doc.TxHash).
+			Str("proposal_id", proposalID).
+			Msg("proposal publication was not signed by its author")
+		return "", false, nil
+	}
+	if proposal.IsSubmitted {
+		return "", false, nil
+	}
+	if !proposal.IsDraft && proposal.PublicationTxHash != doc.TxHash {
+		return "", false, nil
+	}
+	return proposalID, true, nil
+}
+
+func publicationProposalID(metadataURL string) (string, bool) {
+	proposalID, ok := proposalmetadata.ProposalIDFromURL(metadataURL)
+	if !ok {
+		return "", false
+	}
+	if _, err := uuid.FromString(proposalID); err != nil {
+		return "", false
+	}
+	return proposalID, true
+}
+
+func normalizeMetadataHash(value string) (string, bool) {
+	value = strings.ToLower(strings.TrimSpace(value))
+	decoded, err := hex.DecodeString(value)
+	return value, err == nil && len(decoded) == 32
+}
+
+// verifyAuthorSignature requires the proposal author's payment key both in the
+// transaction's explicit required-signers set and in a valid vkey witness.
+func verifyAuthorSignature(tx ledger.Transaction, authorAddress string) error {
+	if !tx.IsValid() {
+		return errors.New("transaction is not valid")
+	}
+	address, err := common.NewAddress(authorAddress)
+	if err != nil {
+		return fmt.Errorf("parse author address: %w", err)
+	}
+	payment, ok := address.PayloadPayload().(common.AddressPayloadKeyHash)
+	if !ok {
+		return errors.New("author address does not use a payment key")
+	}
+
+	required := slices.Contains(tx.RequiredSigners(), payment.Hash)
+	if !required {
+		return errors.New("author payment key is not an explicit required signer")
+	}
+
+	witnesses := tx.Witnesses()
+	if witnesses == nil {
+		return errors.New("transaction has no vkey witnesses")
+	}
+	txHash := tx.Hash()
+	for _, witness := range witnesses.Vkey() {
+		if common.Blake2b224Hash(witness.Vkey) != payment.Hash {
+			continue
+		}
+		if err := common.VerifyVKeySignature(witness.Vkey, witness.Signature, txHash[:]); err == nil {
+			return nil
+		}
+	}
+	return errors.New("author payment-key witness is missing or invalid")
 }
 
 // documentToRow projects a decoded CIP-184 document into the

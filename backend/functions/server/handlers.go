@@ -375,12 +375,11 @@ func (h *handlerDeps) getOnchainDoc(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, singleResponse[any]{Data: doc})
 }
 
-// proposalSubjectKeys returns the set of keys an on-chain CIP-184
-// document might use to point at this proposal. We accept either
-// the explicit anchor_hash the author registered or the submission
-// tx hash if that's all we have.
+// proposalSubjectKeys returns the set of keys an indexed governance document
+// might use to point at this proposal. Publication references use proposal_id;
+// feedback/addenda may use the metadata anchor or final submission tx hash.
 func proposalSubjectKeys(p proposaldao.Proposal) []string {
-	var keys []string
+	keys := []string{p.ProposalID}
 	if p.AnchorHash != "" {
 		keys = append(keys, p.AnchorHash)
 	}

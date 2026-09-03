@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/SundaeSwap-finance/cosponsor-ui/backend/dao/onchaindao"
+	"github.com/SundaeSwap-finance/cosponsor-ui/backend/dao/proposaldao"
 	sundaecli "github.com/SundaeSwap-finance/sundae-go-utils/sundae-cli"
 	syncV2Consumer "github.com/SundaeSwap-finance/sundae-go-utils/sundae-sync-v2-consumer"
 	"github.com/aws/aws-sdk-go/aws"
@@ -38,8 +39,9 @@ func action(c *cli.Context) error {
 	api := dynamodb.New(s)
 
 	h := &Handler{
-		logger:  logger,
-		onchain: onchaindao.Build(api, sundaecli.CommonOpts.Env),
+		logger:    logger,
+		onchain:   onchaindao.Build(api, sundaecli.CommonOpts.Env),
+		proposals: proposaldao.Build(api, sundaecli.CommonOpts.Env),
 	}
 
 	// SyncV2Consumer.Start dispatches between Lambda, raw Kinesis,

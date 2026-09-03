@@ -63,26 +63,28 @@ type proposalContent struct {
 }
 
 type proposalContentAttributes struct {
-	ProposalID                  string                       `json:"proposal_id"`
-	PropRevActive               bool                         `json:"prop_rev_active"`
-	PropAbstract                string                       `json:"prop_abstract"`
-	PropMotivation              string                       `json:"prop_motivation"`
-	PropRationale               string                       `json:"prop_rationale"`
-	GovActionTypeID             string                       `json:"gov_action_type_id"`
-	PropName                    string                       `json:"prop_name"`
-	IsDraft                     bool                         `json:"is_draft"`
-	UserID                      string                       `json:"user_id"`
-	PropSubmitted               bool                         `json:"prop_submitted"`
-	PropSubmissionTxHash        *string                      `json:"prop_submission_tx_hash"`
-	PropSubmissionDate          *string                      `json:"prop_submission_date"`
-	CreatedAt                   string                       `json:"createdAt"`
-	UpdatedAt                   string                       `json:"updatedAt"`
-	IsLocked                    *bool                        `json:"is_locked"`
-	ProposalLinks               []proposaldao.Link           `json:"proposal_links"`
-	ProposalWithdrawals         []proposaldao.Withdrawal     `json:"proposal_withdrawals"`
+	ProposalID                  string                           `json:"proposal_id"`
+	PropRevActive               bool                             `json:"prop_rev_active"`
+	PropAbstract                string                           `json:"prop_abstract"`
+	PropMotivation              string                           `json:"prop_motivation"`
+	PropRationale               string                           `json:"prop_rationale"`
+	GovActionTypeID             string                           `json:"gov_action_type_id"`
+	PropName                    string                           `json:"prop_name"`
+	IsDraft                     bool                             `json:"is_draft"`
+	UserID                      string                           `json:"user_id"`
+	PropPublicationTxHash       *string                          `json:"prop_publication_tx_hash"`
+	PropPublicationSlot         *uint64                          `json:"prop_publication_slot"`
+	PropSubmitted               bool                             `json:"prop_submitted"`
+	PropSubmissionTxHash        *string                          `json:"prop_submission_tx_hash"`
+	PropSubmissionDate          *string                          `json:"prop_submission_date"`
+	CreatedAt                   string                           `json:"createdAt"`
+	UpdatedAt                   string                           `json:"updatedAt"`
+	IsLocked                    *bool                            `json:"is_locked"`
+	ProposalLinks               []proposaldao.Link               `json:"proposal_links"`
+	ProposalWithdrawals         []proposaldao.Withdrawal         `json:"proposal_withdrawals"`
 	ProposalConstitutionContent *proposaldao.ConstitutionContent `json:"proposal_constitution_content"`
-	ProposalHardForkContent     *proposaldao.HardForkContent `json:"proposal_hard_fork_content"`
-	GovActionType               govActionType                `json:"gov_action_type"`
+	ProposalHardForkContent     *proposaldao.HardForkContent     `json:"proposal_hard_fork_content"`
+	GovActionType               govActionType                    `json:"gov_action_type"`
 	// CIP-108 anchor for the on-chain procedure: the BE-served metadata
 	// document URL + blake2b-256 of its exact bytes (see metadata.go).
 	// OMITTED for legacy demo generations whose pools were pledged under
@@ -128,6 +130,14 @@ func toEnvelope(p proposaldao.Proposal) proposalEnvelope {
 	if p.SubmissionDate != "" {
 		submitDate = &p.SubmissionDate
 	}
+	var publicationTxHash *string
+	if p.PublicationTxHash != "" {
+		publicationTxHash = &p.PublicationTxHash
+	}
+	var publicationSlot *uint64
+	if p.PublicationSlot != 0 {
+		publicationSlot = &p.PublicationSlot
+	}
 
 	numericID := fnv64(p.ProposalID)
 
@@ -163,6 +173,8 @@ func toEnvelope(p proposaldao.Proposal) proposalEnvelope {
 					PropName:                    p.Name,
 					IsDraft:                     p.IsDraft,
 					UserID:                      p.UserID,
+					PropPublicationTxHash:       publicationTxHash,
+					PropPublicationSlot:         publicationSlot,
 					PropSubmitted:               p.IsSubmitted,
 					PropSubmissionTxHash:        txHash,
 					PropSubmissionDate:          submitDate,
